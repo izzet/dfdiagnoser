@@ -26,7 +26,7 @@ allocate:
   extends: .corona-flux
   stage: alloc
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "develop"'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
   script:
     # flux alloc --bg submits the allocation and BLOCKS until it is granted
@@ -50,7 +50,7 @@ build-and-test:
   stage: test
   needs: [allocate]
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "develop"'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
   script:
     - JOBID=$(cat .flux-jobid)
@@ -70,7 +70,7 @@ wheels:
   needs: [allocate]
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "develop"'
   script:
     - JOBID=$(cat .flux-jobid)
     - flux proxy "$JOBID" flux run -N 1 bash .gitlab/ci/wheels.sh
@@ -83,7 +83,7 @@ distribute:
   stage: deploy
   needs: [wheels, build-and-test]
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "develop"'
   script:
     - bash .gitlab/ci/distribute.sh
 
@@ -93,7 +93,7 @@ release-allocation:
   # Runs last: alloc → build-and-test → wheels → deallocate.
   needs: [allocate, build-and-test, {job: wheels, optional: true}]
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "develop"'
       when: always
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       when: always
