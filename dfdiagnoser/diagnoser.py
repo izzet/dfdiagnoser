@@ -1,5 +1,4 @@
 import glob
-import io
 import json
 import os
 import signal
@@ -7,10 +6,8 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-import pandas as pd
 import structlog
 
-from .scoring import score_metrics
 from .trend import TrendStrategy, get_trend_strategy
 from .types import DiagnosisResult
 from .utils.log_utils import console_block
@@ -19,6 +16,15 @@ logger = structlog.get_logger()
 
 # Window evidence that is a string, not a number: forwarded to the optimizer as-is (see key_metrics below).
 _STRING_EVIDENCE = frozenset({"step_series"})
+
+# Views whose facts are longitudinal. Online streaming uses `window`; offline batch
+# uses the trace's natural temporal dimensions (epoch/step/time_range). Everything
+# else is spatial/one-shot. See dfanalyzer docs/window-as-longitudinal-axis.md.
+TEMPORAL_VIEW_TYPES = {"window", "epoch", "step", "time_range"}
+# The longitudinal coordinate field carried by each temporal view (its axis), so the
+# diagnoser keys persistence/trend on the right number per view_type.
+TEMPORAL_COORD = {"window": "window_index", "epoch": "epoch",
+                  "step": "step", "time_range": "time_bucket"}
 
 _shutdown_requested = False
 
@@ -79,48 +85,202 @@ class Diagnoser:
         # envelope.  Legacy epoch facts retain arrival-order compatibility.
         self._last_fact_window_index = self.state.current_window
         self._last_facts_native_window = False
+        self._last_facts_carried_window = False
+
+    def diagnose_file(self, path: str, metric_boundaries: dict = {}):
+        """Offline diagnosis from an analyzer output=file bundle dir: replay its
+        facts.jsonl into findings. Scoring/fact-building lives in the analyzer,
+        so the diagnoser is purely a fact consumer."""
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Bundle directory {path} does not exist")
+        if not os.path.isdir(path):
+            raise NotADirectoryError(f"Bundle path {path} is not a directory")
+
+        facts_path = os.path.join(path, "facts.jsonl")
+        if not os.path.exists(facts_path):
+            raise ValueError(f"Bundle directory {path} does not contain facts.jsonl")
+        return DiagnosisResult(findings=self._replay_facts(facts_path))
 
     def diagnose_checkpoint(self, checkpoint_dir: str, metric_boundaries: dict = {}):
-        if not os.path.exists(checkpoint_dir):
-            raise FileNotFoundError(
-                f"Checkpoint directory {checkpoint_dir} does not exist"
-            )
-        if not os.path.isdir(checkpoint_dir):
-            raise NotADirectoryError(
-                f"Checkpoint directory {checkpoint_dir} is not a directory"
-            )
-        if not os.listdir(checkpoint_dir):
-            raise ValueError(f"Checkpoint directory {checkpoint_dir} is empty")
+        """Offline diagnosis from a DFAnalyzer checkpoint dir (the intermediate
+        ``_flat_view_*.parquet`` / ``_raw_stats_*.json`` views) instead of a facts
+        bundle. The checkpoint has no facts, so we derive them rule-free with the
+        analyzer's metric builder (slope facts over ``*_ops_slope`` columns) and
+        replay through the same pipeline as the bundle/streaming paths."""
+        import glob
+        import pandas as pd
 
-        with console_block("Load raw stats"):
-            raw_stats_paths = glob.glob(
-                os.path.join(checkpoint_dir, "_raw_stats_*.json")
-            )
-            if not raw_stats_paths:
-                raise ValueError(
-                    f"Checkpoint directory {checkpoint_dir} does not contain any raw stats files"
-                )
-            with open(raw_stats_paths[0], "r") as f:
-                raw_stats = json.load(f)
-        flat_view_paths = glob.glob(
-            os.path.join(checkpoint_dir, "_flat_view_*.parquet")
-        )
+        if not os.path.exists(checkpoint_dir):
+            raise FileNotFoundError(f"Checkpoint directory {checkpoint_dir} does not exist")
+        if not os.path.isdir(checkpoint_dir):
+            raise NotADirectoryError(f"Checkpoint path {checkpoint_dir} is not a directory")
+
+        flat_view_paths = sorted(glob.glob(os.path.join(checkpoint_dir, "_flat_view_*.parquet")))
         if not flat_view_paths:
             raise ValueError(
-                f"Checkpoint directory {checkpoint_dir} does not contain any flat view files"
+                f"Checkpoint directory {checkpoint_dir} contains no _flat_view_*.parquet "
+                "views. Run dfanalyzer with analyzer.checkpoint=True first."
             )
 
-        with console_block("Score flat views"):
-            scored_flat_views = []
-            for flat_view_path in flat_view_paths:
-                flat_view = pd.read_parquet(flat_view_path)
-                scored_flat_view = score_metrics(flat_view, metric_boundaries)
-                scored_flat_views.append(scored_flat_view)
-
+        flat_views = {
+            self._checkpoint_view_key(p): pd.read_parquet(p) for p in flat_view_paths
+        }
+        raw_stats = self._load_checkpoint_raw_stats(checkpoint_dir)
+        envelope = self._build_checkpoint_fact_envelope(flat_views, raw_stats)
         return DiagnosisResult(
-            flat_view_paths=flat_view_paths,
-            scored_flat_views=scored_flat_views,
+            findings=self._replay_fact_envelopes([envelope], source=checkpoint_dir)
         )
+
+    @staticmethod
+    def _checkpoint_view_key(path: str):
+        """``_flat_view_time_range_1.parquet`` -> ``("time_range",)``: strip the
+        prefix, ``.parquet``, and the trailing ``_<time_granularity>``."""
+        import re
+
+        name = os.path.basename(path)
+        name = name[len("_flat_view_"):] if name.startswith("_flat_view_") else name
+        name = name[: -len(".parquet")] if name.endswith(".parquet") else name
+        name = re.sub(r"_\d+$", "", name)
+        return (name,)
+
+    @staticmethod
+    def _load_checkpoint_raw_stats(checkpoint_dir: str) -> dict:
+        """Load ``_raw_stats_*.json``; return {} if absent."""
+        import glob
+
+        for p in sorted(glob.glob(os.path.join(checkpoint_dir, "_raw_stats_*.json"))):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except (OSError, ValueError):
+                continue
+        return {}
+
+    def _build_checkpoint_fact_envelope(self, flat_views, raw_stats) -> dict:
+        """Derive facts from the flat views with the analyzer's metric builder and
+        package them as an ``analyzer.fact-envelope.v1`` dict. Import is lazy so the
+        bundle/streaming paths stay free of the analyzer dependency."""
+        try:
+            from dftracer.analyzer.fact_engine import MetricFactBuilder
+            from dftracer.analyzer.types import FactEnvelope, FactEnvelopeContext
+        except ImportError as exc:
+            raise ImportError(
+                "diagnose_checkpoint derives facts from checkpoint flat views and "
+                "needs the analyzer's metric fact builder. Install DFAnalyzer "
+                "(pip install dftracer-analyzer) or diagnose an output=file fact "
+                "bundle with diagnose_file instead."
+            ) from exc
+
+        layers = self._layers_from_flat_views(flat_views)
+        builder = MetricFactBuilder(layers=layers, default_emit_mode="aggregate")
+        facts_by_view = builder.evaluate(flat_views=flat_views, raw_stats=raw_stats)
+
+        facts = []
+        for view_facts in facts_by_view.values():
+            for fact in view_facts:
+                fact.finalize_id()
+                facts.append(fact)
+
+        context = FactEnvelopeContext(
+            layers=layers,
+            view_types=[view_key[-1] for view_key in flat_views],
+            time_granularity=raw_stats.get("time_granularity") if isinstance(raw_stats, dict) else None,
+            time_resolution=raw_stats.get("time_resolution") if isinstance(raw_stats, dict) else None,
+            total_event_count=raw_stats.get("total_event_count") if isinstance(raw_stats, dict) else None,
+        )
+        logger.info(
+            "diagnoser.checkpoint.facts_built",
+            fact_count=len(facts),
+            layers=layers,
+            views=[view_key[-1] for view_key in flat_views],
+        )
+        return FactEnvelope(context=context, facts=facts).to_dict()
+
+    @staticmethod
+    def _layers_from_flat_views(flat_views) -> list:
+        """Discover the layer set from the ``<layer>_ops_slope`` columns."""
+        suffix = "_ops_slope"
+        layers = set()
+        for df in flat_views.values():
+            for col in df.columns:
+                if col.endswith(suffix):
+                    layers.add(col[: -len(suffix)])
+        return sorted(layers)
+
+    def diagnose_facts(self, facts_path: str, output_handler=None) -> DiagnosisResult:
+        """Offline replay of saved analyzer fact envelopes -> findings, with no
+        Mofka/streaming dependency. ``facts_path`` may be a ``.jsonl`` file (one
+        ``analyzer.fact-envelope.v1`` object per line) or a directory of
+        per-window envelope ``.json`` files."""
+        if not os.path.exists(facts_path):
+            raise FileNotFoundError(f"Facts path {facts_path} does not exist")
+        result = DiagnosisResult(findings=self._replay_facts(facts_path))
+        if output_handler is not None:
+            output_handler(result)
+        return result
+
+    def _replay_facts(self, facts_path: str):
+        """Replay fact envelopes through the same longitudinal pipeline the Mofka
+        stream uses, then build findings. Shared by diagnose_facts and diagnose_file.
+        current_window is aligned to each fact's window coordinate on ingest
+        (record_fact), so a single envelope spanning many windows/epochs still
+        accumulates persistence and matches the online path (online/offline parity)."""
+        return self._replay_fact_envelopes(
+            self._read_fact_envelopes(facts_path), source=facts_path,
+        )
+
+    def _replay_fact_envelopes(self, envelopes, source: str = "<memory>"):
+        """Ingest an iterable of fact-envelope dicts through the longitudinal
+        pipeline and build findings. Transport-agnostic core shared by the file
+        bundle replay (``_replay_facts``) and the in-memory checkpoint path
+        (``diagnose_checkpoint``), so all offline sources produce identical
+        findings."""
+        with console_block("Replay fact envelopes"):
+            window_count = 0
+            for envelope in envelopes:
+                self._ingest_fact_envelope(envelope)
+                window_count += 1
+        logger.info("diagnoser.facts.replayed", windows=window_count, path=source)
+
+        findings = self._build_longitudinal_summary()
+        for finding in findings:
+            logger.info(
+                "diagnoser.finding",
+                finding_type=finding.finding_type,
+                scope=finding.scope,
+                view_type=finding.view_type,
+                motif=finding.motif,
+                severity=finding.severity,
+                prevalence=round(finding.trend.prevalence, 4),
+                persistence=finding.trend.persistence,
+                trend_direction=finding.trend.trend_direction,
+                summary=finding.summary,
+            )
+        return findings
+
+    @staticmethod
+    def _read_fact_envelopes(facts_path: str):
+        """Yield fact-envelope dicts from a ``.jsonl`` file (one per line) or a
+        directory of per-window envelope ``.json`` files (sorted by name)."""
+        if os.path.isdir(facts_path):
+            paths = sorted(glob.glob(os.path.join(facts_path, "*.json")))
+            if not paths:
+                raise ValueError(f"No .json envelope files found in {facts_path}")
+            for p in paths:
+                with open(p, "r", encoding="utf-8") as f:
+                    yield json.load(f)
+        else:
+            with open(facts_path, "r", encoding="utf-8") as f:
+                for line_no, line in enumerate(f, start=1):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        yield json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(
+                            f"Invalid JSON on line {line_no} of {facts_path}: {exc}"
+                        ) from exc
 
     def diagnose_mofka(
         self,
@@ -272,9 +432,9 @@ class Diagnoser:
                                     "window_index": self._last_fact_window_index,
                                 })
                     else:
-                        self._handle_flat_view(
-                            event, metadata, metric_boundaries, output_handler
-                        )
+                        # Non-facts artifacts (e.g. flat views) are ignored: the
+                        # diagnoser is a pure fact consumer now (scoring/fact-building
+                        # moved to the analyzer).
                         flat_view_count += 1
                         # A window flat view is the analyzer's completion watermark.
                         # It may follow a fact-bearing window or be the only artifact
@@ -292,11 +452,10 @@ class Diagnoser:
                         event_index=event_count,
                     )
 
-                # Only advance the analysis window after facts events (epoch
-                # boundaries), not after flat_view events which are just scored
-                # data.  This ensures consecutive epochs produce consecutive
-                # window indices so persistence tracking works correctly.
-                if artifact_type == "analysis_facts" and not self._last_facts_native_window:
+                # Facts that carry their own window coordinate already aligned
+                # current_window on ingest. Only coordinate-less facts still
+                # advance it by arrival order.
+                if artifact_type == "analysis_facts" and not self._last_facts_carried_window:
                     self.state.advance_window()
                 ack_event(event)
                 future = consumer.pull()
@@ -353,38 +512,111 @@ class Diagnoser:
             del consumer
             del driver
 
-    def _handle_flat_view(self, event, metadata, metric_boundaries, output_handler):
-        payload = event.data
-        if payload is None:
-            logger.warning("diagnoser.flat_view.no_data")
-            return
-        if isinstance(payload, list):
-            if not payload:
-                logger.warning("diagnoser.flat_view.empty_payload")
-                return
-            payload = b"".join(payload)
+    def diagnose_zmq(
+        self,
+        address: str,
+        bind: bool = True,
+        metric_boundaries: dict = {},
+        stop_name: str = "end",
+        output_address: str = "",
+        output_bind: bool = True,
+        idle_timeout_sec: float = 10.0,
+        poll_timeout_ms: int = 1000,
+    ) -> DiagnosisResult:
+        """ZMQ streaming consumer mirroring diagnose_mofka. Pulls analyzer fact
+        envelopes (multipart [metadata_json, payload], matching analyzer ZMQOutput)
+        off a PULL socket, ingests them through the shared transport-agnostic core,
+        optionally streams control findings to a PUSH output socket, and returns the
+        longitudinal summary on idle timeout / stop sentinel / shutdown."""
+        import zmq
+        from .streaming.zmq_io import open_consumer, open_producer
 
-        flat_view = pd.read_parquet(io.BytesIO(payload))
-        scored_flat_view = score_metrics(flat_view, metric_boundaries)
+        context, consumer = open_consumer(address, bind=bind)
+        poller = zmq.Poller()
+        poller.register(consumer, zmq.POLLIN)
 
-        # Record score summaries into state
-        self.state.record_scored_summary(scored_flat_view)
+        out_ctx = findings_producer = None
+        if output_address:
+            try:
+                out_ctx, findings_producer = open_producer(output_address, bind=output_bind)
+                logger.info("diagnoser.findings_producer.open", address=output_address)
+            except Exception:
+                logger.warning("diagnoser.findings_producer.failed", exc_info=True)
 
-        result = DiagnosisResult(
-            flat_view_paths=[],
-            scored_flat_views=[scored_flat_view],
-        )
-        output_handler(result)
+        facts_count = 0
+        last_event_time = None
+        logger.info("diagnoser.zmq.start", address=address, idle_timeout_sec=idle_timeout_sec)
+        install_shutdown_handler()
+        try:
+            while not _shutdown_requested:
+                socks = dict(poller.poll(timeout=poll_timeout_ms))
+                if consumer not in socks:
+                    if (last_event_time is not None and idle_timeout_sec > 0
+                            and (time.monotonic() - last_event_time) >= idle_timeout_sec):
+                        logger.info("diagnoser.zmq.idle_timeout",
+                                    idle_sec=round(time.monotonic() - last_event_time, 1))
+                        break
+                    continue
+                parts = consumer.recv_multipart()
+                last_event_time = time.monotonic()
+                if not parts:
+                    continue
+                try:
+                    metadata = json.loads(parts[0].decode("utf-8"))
+                except (ValueError, TypeError):
+                    metadata = {}
+                if metadata.get("name") == stop_name:
+                    logger.info("diagnoser.zmq.stop_sentinel", facts_count=facts_count)
+                    break
+                artifact_type = metadata.get("artifact_type", "flat_view")
+                try:
+                    if artifact_type == "analysis_facts" and len(parts) > 1:
+                        envelope = json.loads(parts[1].decode("utf-8"))
+                        touched_keys = self._ingest_fact_envelope(envelope)
+                        facts_count += 1
+                        if findings_producer is not None:
+                            control = self._build_control_findings(
+                                window_index=self.state.current_window,
+                                touched_keys=touched_keys,
+                            )
+                            if control:
+                                self._publish_findings_zmq(findings_producer, control, "control")
+                    # else: non-facts (flat_view) ignored -- the diagnoser is a pure
+                    # fact consumer (scoring/fact-building live in the analyzer).
+                except Exception:
+                    logger.exception("diagnoser.zmq.event_error", artifact_type=artifact_type)
+        finally:
+            findings = self._build_longitudinal_summary()
+            logger.info("diagnoser.zmq.done", facts_count=facts_count, findings=len(findings))
+            if findings_producer is not None:
+                try:
+                    self._publish_findings_zmq(findings_producer, findings, "summary")
+                finally:
+                    findings_producer.close(linger=0)
+                    out_ctx.term()
+            consumer.close(linger=0)
+            context.term()
+        return DiagnosisResult(findings=findings)
 
-        logger.info(
-            "diagnoser.flat_view.scored",
-            rows=len(flat_view),
-            view_type=metadata.get("view_type", "unknown"),
-        )
+    def _publish_findings_zmq(self, producer, findings, publish_mode="summary"):
+        """Send findings over a ZMQ PUSH socket as multipart [metadata, wire_dict],
+        the diagnosis_findings -> optimizer hop (mirrors the Mofka publish)."""
+        for finding in findings:
+            metadata = {
+                "artifact_type": "diagnosis_finding",
+                "publish_mode": publish_mode,
+                "finding_type": finding.finding_type,
+                "scope": finding.scope,
+            }
+            producer.send_multipart([
+                json.dumps(metadata).encode("utf-8"),
+                json.dumps(finding.to_wire_dict()).encode("utf-8"),
+            ])
 
     def _handle_analysis_facts(self, event, metadata):
-        from .state import FactObservation
-
+        """Mofka-path wrapper: decode the event payload into a fact envelope,
+        then delegate to the shared, transport-agnostic ingest core so the
+        streaming and offline paths accumulate state identically."""
         payload = event.data
         if payload is None:
             logger.warning("diagnoser.analysis_facts.no_data")
@@ -396,6 +628,20 @@ class Diagnoser:
             payload = b"".join(payload)
 
         envelope = json.loads(payload.decode("utf-8"))
+        return self._ingest_fact_envelope(envelope)
+
+    def _ingest_fact_envelope(self, envelope: dict):
+        """Accumulate one analyzer fact envelope into longitudinal state.
+
+        Transport-agnostic: shared verbatim by the Mofka stream path
+        (``_handle_analysis_facts``) and the offline replay path
+        (``diagnose_facts``). Because both feed the same envelope dicts produced
+        by ``AnalysisResult.to_fact_envelope()``, online and offline produce
+        byte-identical findings. Returns the set of (fact_type, scope) keys
+        touched in this window.
+        """
+        from .state import FactObservation
+
         facts = envelope.get("facts", [])
 
         native_windows = set()
@@ -440,6 +686,7 @@ class Diagnoser:
         )
 
         touched_keys = set()
+        self._last_facts_carried_window = self._last_facts_native_window
         for fact in facts:
             metrics = fact.get("evidence", {}).get("metrics", {})
             if metrics.get("liveflow_v1_attribution") == 1.0 and metrics.get("planner_history_ready") != 1:
@@ -455,40 +702,62 @@ class Diagnoser:
                 severity_score = float(severity) if severity else 0
                 severity_label = "unknown"
 
-            # scope is a nested dict: {"entity": str, "layer": str|null, ...}
-            # For per_row facts, entity is the row index (e.g., "0", "1") which
-            # changes every epoch — use view_type instead so the same fact_type
-            # accumulates into one tracker for longitudinal persistence tracking.
+            # The fact's window carries its view_type, the analysis window (the
+            # longitudinal coordinate for temporal views), and epoch/step metadata.
+            window = fact.get("window", {})
+            view_type = window.get("view_type") if isinstance(window, dict) else None
+            epoch = window.get("epoch") if isinstance(window, dict) else None
+            # Select the longitudinal coordinate by the view's axis: window->window_index,
+            # epoch->epoch, step->step, time_range->time_bucket.
+            coord_field = TEMPORAL_COORD.get(view_type)
+            fact_coord = (window.get(coord_field)
+                          if (isinstance(window, dict) and coord_field) else None)
+            if view_type in TEMPORAL_VIEW_TYPES and fact_coord is not None:
+                self._last_facts_carried_window = True
+
+            # scope is a nested dict: {"entity": str|null, "layer": str|null, ...}.
+            # Two-level scope keyed off the fact's view_type:
+            #   aggregate fact (entity is None / "window") -> "layer:view_type"
+            #       (whole-view rollup, e.g. "reader_posix:file_name", "app:epoch")
+            #   detail fact (entity set)                  -> "layer:view_type:entity"
+            #       (per-entity, e.g. "reader_posix:file_name:/d/x.npz", "app:epoch:5")
             scope = fact.get("scope", "global")
             if isinstance(scope, dict):
                 node = scope.get("node", "")
                 layer = scope.get("layer")
-                entity = str(scope.get("entity", "global"))
-                # Numeric entities are per-row indices; use view_type for tracking
-                if entity.isdigit():
-                    scope_key = envelope.get("view_type", "global")
-                else:
-                    scope_key = entity
+                raw_entity = scope.get("entity")
+                base = view_type or "global"
                 if layer:
-                    scope_key = f"{layer}:{scope_key}"
+                    base = f"{layer}:{base}"
+                entity = "" if raw_entity is None else str(raw_entity)
+                if entity and entity != "window":
+                    scope_key = f"{base}:{entity}"
+                else:
+                    scope_key = base
                 # Per-node scope: prepend node for independent tracking
                 if node:
-                    scope_key = f"node:{node}:{scope_key}" if scope_key else f"node:{node}"
+                    scope_key = f"node:{node}:{scope_key}"
             else:
                 scope_key = str(scope)
 
-            # window may have epoch info
-            window = fact.get("window", {})
-            epoch = window.get("epoch") if isinstance(window, dict) else None
-
             obs = FactObservation(
-                window_index=self._last_fact_window_index,
+                # A native control window identifies the whole envelope. Otherwise
+                # temporal facts are keyed on the coordinate they carry, and
+                # spatial facts fall back to the current window.
+                window_index=(
+                    self._last_fact_window_index
+                    if self._last_facts_native_window
+                    else fact_coord
+                    if (view_type in TEMPORAL_VIEW_TYPES and fact_coord is not None)
+                    else self.state.current_window
+                ),
                 epoch=epoch,
                 severity_score=severity_score,
                 severity_label=severity_label,
                 evidence=fact.get("evidence", {}),
                 opportunity_tags=fact.get("opportunity_tags", []),
                 suppresses_tags=fact.get("suppresses_tags", []),
+                view_type=view_type,
             )
             key = (fact.get("fact_type", "unknown"), scope_key)
             self.state.record_fact(key, obs)
@@ -499,11 +768,16 @@ class Diagnoser:
                 window_index=self._last_fact_window_index,
                 fact_type=fact.get("fact_type"),
                 scope=scope_key,
+                view_type=view_type,
                 severity_score=round(severity_score, 3),
                 severity_label=severity_label,
                 opportunity_tags=fact.get("opportunity_tags", []),
                 epoch=epoch,
             )
+
+        if not self._last_facts_native_window:
+            # Coordinate-carrying facts move current_window during ingest.
+            self._last_fact_window_index = self.state.current_window
 
         return touched_keys
 
@@ -599,6 +873,9 @@ class Diagnoser:
             )
 
             layer, _ = self._split_scope(scope)
+            # view_type is consistent within a tracker since the scope key
+            # derives from it; take it from the peak obs.
+            view_type = peak_obs.view_type
             # Forward evidence metrics from the peak observation so the
             # optimizer can compute target values (e.g., Amdahl's Law).
             # DFDIAGNOSER_METRICS_FROM=current instead forwards THIS window's observation. Needed for
@@ -646,6 +923,7 @@ class Diagnoser:
                 opportunity_tags=all_tags,
                 suppresses_tags=all_suppresses,
                 key_metrics=key_metrics,
+                view_type=view_type,
             )
             findings.append(finding)
 
@@ -838,28 +1116,9 @@ class Diagnoser:
                 trend_direction=finding.trend.trend_direction,
                 publish_mode=publish_mode,
             )
-            payload_dict = {
-                "finding_type": finding.finding_type,
-                "scope": finding.scope,
-                "layer": finding.layer,
-                "motif": finding.motif,
-                "severity": finding.severity,
-                "severity_score": finding.severity_score,
-                "confidence": finding.confidence,
-                "prevalence": finding.trend.prevalence,
-                "persistence": finding.trend.persistence,
-                "support_windows": finding.trend.support_windows,
-                "trend_direction": finding.trend.trend_direction,
-                "last_seen_window": finding.trend.last_seen_window,
-                "contributing_facts": finding.contributing_facts,
-                "recommendation_bundle": finding.recommendation_bundle,
-                "opportunity_tags": finding.opportunity_tags,
-                "suppresses_tags": finding.suppresses_tags,
-                "summary": finding.summary,
-                "window_index": finding.trend.last_seen_window,
-                "publish_mode": publish_mode,
-                "key_metrics": finding.key_metrics,
-            }
+            # Shared serializer (parity with offline findings.json output).
+            payload_dict = finding.to_wire_dict()
+            payload_dict["publish_mode"] = publish_mode
             payload = json.dumps(payload_dict).encode("utf-8")
             metadata = {
                 "type": "diagnosis_finding",
